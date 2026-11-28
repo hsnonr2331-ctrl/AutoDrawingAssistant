@@ -13,6 +13,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
@@ -45,15 +46,45 @@ class OverlayService : Service() {
 
     private fun request(path: String, method: String = "POST") {
         thread {
-            try {
-                val c = URL("http://127.0.0.1:8080$path")
-                    .openConnection() as HttpURLConnection
-                c.requestMethod = method
-                c.connectTimeout = 2000
-                c.readTimeout = 2000
-                c.inputStream.close()
-                c.disconnect()
-            } catch (_: Exception) {}
+            var lastError = "Sunucuya ulasilamadi"
+            var success = false
+            repeat(3) { attempt ->
+                if (!success) {
+                    var c: HttpURLConnection? = null
+                    try {
+                        c = (URL("http://127.0.0.1:8080$path")
+                            .openConnection() as HttpURLConnection).apply {
+                            requestMethod = method
+                            connectTimeout = 10000
+                            readTimeout = 10000
+                            useCaches = false
+                        }
+                        val code = c.responseCode
+                        if (code in 200..299) {
+                            c.inputStream?.close()
+                            success = true
+                        } else {
+                            lastError = "Sunucu hatasi: HTTP $code"
+                        }
+                    } catch (e: Exception) {
+                        lastError = e.message ?: "Baglanti hatasi"
+                    } finally {
+                        c?.disconnect()
+                    }
+                    if (!success && attempt < 2) Thread.sleep(600)
+                }
+            }
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (success) {
+                        if (path == "/overlay/start") "Baslat komutu sunucuya iletildi"
+                        else if (path == "/overlay/stop") "Durdur komutu iletildi"
+                        else "Ayarlar gonderildi"
+                    } else "HATA: $lastError",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 

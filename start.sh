@@ -2,6 +2,9 @@
 APP="$HOME/AutoDrawingAssistant"
 cd "$APP" || exit 1
 
+# Telefon ekran kapaliyken de sunucuyu calistir
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+
 if ! command -v adb >/dev/null 2>&1; then
     echo "ADB bulunamadi. Kurulum komutunu yeniden calistir."
     exit 1
@@ -36,7 +39,10 @@ fi
 # Ayni portta eski sunucu varsa ikinci kez baslatma.
 if ! curl -fsS http://127.0.0.1:8080/durum >/dev/null 2>&1; then
     nohup python "$APP/auto_drawing_web.py" > "$APP/server.log" 2>&1 &
-    sleep 2
+    for i in $(seq 1 20); do
+        curl -fsS http://127.0.0.1:8080/durum >/dev/null 2>&1 && break
+        sleep 1
+    done
 fi
 
 echo "Auto Drawing aciliyor: http://127.0.0.1:8080"
