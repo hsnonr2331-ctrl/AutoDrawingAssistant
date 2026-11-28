@@ -180,64 +180,78 @@ def hd_vektor_uret(img_bytes, cozunurluk=240):
     return normalize_yollar
 
 def internetten_gorsel_cek(sorgu, mod):
+    import html
     global son_sorgu, son_urller
+
+    sorgu = sorgu.strip()
+    if not sorgu:
+        return None, "Arama kelimesi bos."
+
     ingilizce = turkce_cevir(sorgu)
     if mod == "yazici":
         arama_terimi = f"{ingilizce} portrait illustration high contrast"
         filtre = ""
     else:
-        arama_terimi = f"{ingilizce} pencil sketch line art drawing"
+        arama_terimi = f"{ingilizce} pencil sketch line drawing"
         filtre = "&qft=+filterui:photo-linedrawing"
 
     try:
-        anahtar = f"{sorgu}_{mod}"
-        if anahtar != son_sorgu or not son_urller:
-            q = urllib.parse.quote(arama_terimi)
-            url = f"https://www.bing.com/images/search?q={q}{filtre}&form=IRFLTR"
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Xiaomi) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9"
-            })
-            with urllib.request.urlopen(req, timeout=10) as r:
-                html = r.read().decode("utf-8", errors="ignore")
+        q = urllib.parse.quote_plus(arama_terimi)
+        url = f"https://www.bing.com/images/search?q={q}{filtre}&form=HDRSC3&first=1"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8"
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            page = r.read().decode("utf-8", errors="ignore")
 
-            bulunanlar = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', html)
-            if not bulunanlar:
-                bulunanlar = re.findall(r'src="(https://tse\d+\.mm\.bing\.net/th\?id=[^"]+)"', html)
+        bulunanlar = []
+        patterns = [
+            r'"murl"\s*:\s*"([^"]+)"',
+            r'murl&quot;:&quot;(https?://[^&]+?)&quot;',
+            r'"imgurl"\s*:\s*"([^"]+)"'
+        ]
+        for pattern in patterns:
+            for raw in re.findall(pattern, page, re.I):
+                u = html.unescape(raw).replace("\\/", "/")
+                u = urllib.parse.unquote(u)
+                if u.startswith("http") and u not in bulunanlar:
+                    bulunanlar.append(u)
 
-            temiz = []
-            for u in bulunanlar:
-                uc = u.replace("\\/", "/")
-                if uc not in temiz:
-                    temiz.append(uc)
+        son_sorgu = f"{sorgu}_{mod}"
+        son_urller = bulunanlar[:]
+        if not bulunanlar:
+            return None, f"'{sorgu}' icin yeni gorsel bulunamadi."
 
-            son_sorgu = anahtar
-            son_urller = temiz[:12]
-
-        if not son_urller:
-            return None, f"'{sorgu}' icin gorsel bulunamadi."
-
-        deneme = son_urller[:]
-        random.shuffle(deneme)
-
-        for img_url in deneme[:5]:
+        for img_url in bulunanlar[:18]:
             try:
-                req_img = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req_img, timeout=8) as r_img:
-                    veri = r_img.read()
+                req_img = urllib.request.Request(img_url, headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://www.bing.com/"
+                })
+                with urllib.request.urlopen(req_img, timeout=10) as r_img:
+                    veri = r_img.read(12 * 1024 * 1024 + 1)
+                if len(veri) > 12 * 1024 * 1024:
+                    continue
+
+                Image.open(io.BytesIO(veri)).verify()
+
                 if mod == "yazici":
                     yollar = yazici_modu_uret(veri, satir_sayisi=130, tonlama=True)
+                    etiket = "YAZICI BASKI"
                 else:
                     yollar = hd_vektor_uret(veri, cozunurluk=240)
+                    etiket = "HD ESKIZ"
+
                 if yollar and len(yollar) >= 6:
-                    etiket = "YAZICI BASKI" if mod == "yazici" else "HD ESKIZ"
-                    return yollar, f"{etiket} Hazir: {sorgu.upper()} ({len(yollar)} vurus)"
+                    return yollar, f"{etiket}: {sorgu.upper()} - {len(yollar)} cizgi"
             except Exception:
                 continue
 
-        return None, "Gorsel indirilemedi, tekrar basip digerini deneyin."
+        return None, f"'{sorgu}' icin uygun gorsel islenemedi."
     except Exception as e:
-        return None, f"Arama Hatasi: {str(e)[:45]}"
+        return None, f"Gorsel arama hatasi: {str(e)[:90]}"
 
 def adb_kontrol():
     try:
@@ -465,6 +479,7 @@ HTML = """<!DOCTYPE html>
   let aktifYol = [];
   let sonNokta = null;
   let sonYuklenenImgData = null;
+  let aramaNo = 0;
 
   function modSec(mod) {
     aktifMod = mod;
@@ -557,17 +572,47 @@ HTML = """<!DOCTYPE html>
   function internetGetir() {
     const q = document.getElementById('istek').value.trim();
     if (!q) return;
+
+    const no = ++aramaNo;
+    const btn = document.getElementById('btnGetir');
+
     sonYuklenenImgData = null;
-    document.getElementById('durum').innerText = (aktifMod === 'yazici' ? 'Yazici baskisi hazirlaniyor: ' : 'HD Karakalem eskiz araniyor: ') + q + '...';
-    fetch(`/gorsel_bul?q=${encodeURIComponent(q)}&mod=${aktifMod}`)
-      .then(r => r.json())
-      .then(d => {
-        document.getElementById('durum').innerText = d.mesaj;
-        if (d.ok && d.cizgiler) {
-          cizgiler = d.cizgiler;
-          yenidenCiz();
-        }
-      });
+    cizgiler = [];
+    aktifYol = [];
+    ctx.clearRect(0, 0, cv.width, cv.height);
+
+    btn.disabled = true;
+    document.getElementById('durum').innerText =
+      (aktifMod === 'yazici' ? 'Yazici icin yeni gorsel araniyor: ' : 'HD eskiz icin yeni gorsel araniyor: ') + q;
+
+    fetch(`/gorsel_bul?q=${encodeURIComponent(q)}&mod=${aktifMod}&t=${Date.now()}`, {
+      cache: 'no-store'
+    })
+    .then(r => {
+      if (!r.ok) throw new Error('Arama sunucusu HTTP ' + r.status);
+      return r.json();
+    })
+    .then(d => {
+      if (no !== aramaNo) return;
+      document.getElementById('durum').innerText = d.mesaj;
+      if (d.ok && Array.isArray(d.cizgiler) && d.cizgiler.length) {
+        cizgiler = d.cizgiler;
+        yenidenCiz();
+      } else {
+        cizgiler = [];
+        ctx.clearRect(0, 0, cv.width, cv.height);
+      }
+    })
+    .catch(e => {
+      if (no === aramaNo) {
+        cizgiler = [];
+        ctx.clearRect(0, 0, cv.width, cv.height);
+        document.getElementById('durum').innerText = 'Arama hatasi: ' + e.message;
+      }
+    })
+    .finally(() => {
+      if (no === aramaNo) btn.disabled = false;
+    });
   }
 
   function galeriYukle(input) {
