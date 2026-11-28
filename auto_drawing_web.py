@@ -388,7 +388,7 @@ HTML = """<!DOCTYPE html>
 
   <div class="satir">
     <button class="btn-temizle" onclick="temizle()">Temizle</button>
-    <button class="btn-baslat" id="btnBaslat" onclick="gonder()">YAZICI BASKISINI BASLAT (6 SN)</button>
+    <button class="btn-baslat" id="btnBaslat" onclick="gonder()">UYGULAMAYI AÇ</button>
   </div>
 
   <div class="ayar-kutu">
@@ -442,7 +442,7 @@ HTML = """<!DOCTYPE html>
       tV.className = 'sekme';
       bG.innerText = 'YAZICI ICIN BUL';
       bG.style.background = '#0097e6';
-      bB.innerText = 'YAZICI BASKISINI BASLAT (6 SN)';
+      bB.innerText = 'UYGULAMAYI AÇ';
       cv.style.borderColor = '#00d2ff';
     } else {
       tY.className = 'sekme';
@@ -577,6 +577,12 @@ HTML = """<!DOCTYPE html>
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({cizgiler: cizgiler, mod: aktifMod})
+    }).then(r => {
+      if (!r.ok) throw new Error('Çizim hazırlanamadı');
+      document.getElementById('durum').innerText = 'Çizim hazır. Uygulama açılıyor...';
+      window.location.href = 'autodrawing://open';
+    }).catch(e => {
+      document.getElementById('durum').innerText = e.message;
     });
   }
 
@@ -632,16 +638,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/overlay/start":
             if hazir_cizgiler and not calisiyor:
+                durdur_event.clear()
                 threading.Thread(target=cizim_yap, args=(hazir_cizgiler, hazir_mod), daemon=True).start()
-            self.send_response(200); self.end_headers()
-            return
+            self.send_response(200); self.end_headers(); return
+
         uzunluk = int(self.headers.get("Content-Length", 0))
         veri = json.loads(self.rfile.read(uzunluk).decode("utf-8")) if uzunluk else {}
         if path == "/ciz":
             hazir_cizgiler = veri.get("cizgiler", [])
             hazir_mod = veri.get("mod", "vektor")
-            threading.Thread(target=cizim_yap, args=(hazir_cizgiler, hazir_mod), daemon=True).start()
             self.send_response(200); self.end_headers()
+        durum["mesaj"] = "Çizim hazır. Uygulamadaki Başlat düğmesine basın."
+        self.send_response(200); self.end_headers()
         elif path == "/galeri_isle":
             try:
                 b64 = veri.get("img", "").split(",", 1)[1]
