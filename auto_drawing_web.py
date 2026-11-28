@@ -1,6 +1,6 @@
-import time, threading, subprocess, json, math, io, re, random, base64, urllib.request, urllib.parse
+import time, threading, subprocess, json, math, io, re, random, base64, urllib.request, urllib.parse, mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 from PIL import Image, ImageOps, ImageFilter
 
 durum = {
@@ -397,6 +397,13 @@ HTML = """<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="satir">
+    <button onclick="window.location.href='/spiralist/autodrawing.html'"
+      style="background:#7139a8;border-color:#a55eea;width:100%;padding:12px">
+      SPIRALIST AI ÇİZİM MOTORU
+    </button>
+  </div>
+
   <div class="arama-bar">
     <input type="text" id="istek" placeholder="Ne basilsin/cizilsin? (orn: biyikli cocuk, aslan)" onkeydown="if(event.key==='Enter') internetGetir()">
     <button class="btn-getir" id="btnGetir" onclick="internetGetir()">YAZICI ICIN BUL</button>
@@ -636,6 +643,41 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         p = urlparse(self.path)
         qs = parse_qs(p.query)
+        # SPIRALIST_STATIC_ROUTE
+        if p.path.startswith("/spiralist/"):
+            from pathlib import Path
+            root = (Path(__file__).resolve().parent / "spiralist_engine").resolve()
+            rel = unquote(p.path[len("/spiralist/"):])
+            target = (root / rel).resolve()
+            if target != root and root not in target.parents:
+                self.send_error(403)
+                return
+            if target.is_dir():
+                target = target / "index.html"
+            if not target.is_file():
+                self.send_error(404)
+                return
+            types = {
+                ".mjs": "application/javascript",
+                ".js": "application/javascript",
+                ".wasm": "application/wasm",
+                ".html": "text/html; charset=utf-8",
+                ".css": "text/css; charset=utf-8"
+            }
+            mime = types.get(target.suffix.lower()) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(target.stat().st_size))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            with target.open("rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+            return
+
         if p.path == "/":
             self.send_response(200); self.send_header("Content-type", "text/html; charset=utf-8"); self.end_headers()
             self.wfile.write(HTML.encode("utf-8"))

@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - 'app/**'
+      - 'spiralist_engine/**'
+      - 'auto_drawing_web.py'
       - '*.kts'
       - 'gradle.properties'
       - '.github/workflows/build.yml'
