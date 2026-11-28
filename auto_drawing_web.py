@@ -21,6 +21,7 @@ durdur_event = threading.Event()
 calisma_lock = threading.Lock()
 son_sorgu = ""
 son_urller = []
+son_gorsel_bytes = None
 
 def turkce_cevir(metin):
     s = metin.strip()
@@ -180,14 +181,25 @@ def hd_vektor_uret(img_bytes, cozunurluk=240):
     return normalize_yollar
 
 
-def internetten_gorsel_cek(sorgu, mod):
+def kaliteye_gore_uret(img_bytes, mod, kalite):
+    if mod == 'yazici':
+        satir = 95 if kalite == 'dusuk' else (130 if kalite == 'orta' else 175)
+        yollar = yazici_modu_uret(img_bytes, satir_sayisi=satir, tonlama=True)
+        return yollar, 'YAZICI'
+    coz = 180 if kalite == 'dusuk' else (240 if kalite == 'orta' else 310)
+    yollar = hd_vektor_uret(img_bytes, cozunurluk=coz)
+    return yollar, 'HD ESKIZ'
+
+
+def internetten_gorsel_cek(sorgu, mod, kalite='orta'):
     import html
-    global son_sorgu, son_urller
+    global son_sorgu, son_urller, son_gorsel_bytes
 
     sorgu=sorgu.strip()
     if not sorgu:
         return None,"Arama kelimesi bos."
 
+    son_gorsel_bytes = None
     ingilizce=turkce_cevir(sorgu)
     ekler=[
         "",
@@ -286,15 +298,11 @@ def internetten_gorsel_cek(sorgu, mod):
             im.verify()
             denenmis+=1
 
-            if mod=="yazici":
-                yollar=yazici_modu_uret(veri,satir_sayisi=130,tonlama=True)
-                etiket="YAZICI"
-            else:
-                yollar=hd_vektor_uret(veri,cozunurluk=240)
-                etiket="HD ESKIZ"
+            yollar, etiket = kaliteye_gore_uret(veri, mod, kalite)
 
             if yollar and len(yollar)>=6:
-                return yollar,f"{etiket}: {sorgu.upper()} | {len(yollar)} cizgi | {denenmis}. kaynak"
+                son_gorsel_bytes = veri
+                return yollar,f"{etiket}: {sorgu.upper()} | {len(yollar)} cizgi | {kalite.upper()} | {denenmis}. kaynak"
 
         except Exception:
             continue
@@ -477,7 +485,7 @@ HTML = """<!DOCTYPE html>
     <label class="btn-galeri">Galeriden Resim Sec
       <input type="file" accept="image/*" style="display:none" onchange="galeriYukle(this)">
     </label>
-    <select id="kaliteSelect" onchange="sonResmiYenidenIsle()">
+    <select id="kaliteSelect" onchange="kaliteDegis()">
       <option value="dusuk">Hizli / Seyrek</option>
       <option value="orta" selected>Normal Kalite</option>
       <option value="yuksek">Ultra HD Detay</option>
@@ -528,6 +536,7 @@ HTML = """<!DOCTYPE html>
   let sonNokta = null;
   let sonYuklenenImgData = null;
   let aramaNo = 0;
+  let aramaGorseliVar = false;
 
   function modSec(mod) {
     aktifMod = mod;
@@ -553,6 +562,8 @@ HTML = """<!DOCTYPE html>
     }
     if (sonYuklenenImgData) {
       sonResmiYenidenIsle();
+    } else if (aramaGorseliVar) {
+      kaliteDegis();
     }
   }
 
@@ -614,6 +625,7 @@ HTML = """<!DOCTYPE html>
   function temizle() {
     cizgiler = [];
     sonYuklenenImgData = null;
+    aramaGorseliVar = false;
     ctx.clearRect(0, 0, cv.width, cv.height);
   }
 
@@ -625,6 +637,7 @@ HTML = """<!DOCTYPE html>
     const btn = document.getElementById('btnGetir');
 
     sonYuklenenImgData = null;
+    aramaGorseliVar = false;
     cizgiler = [];
     aktifYol = [];
     ctx.clearRect(0, 0, cv.width, cv.height);
@@ -633,7 +646,7 @@ HTML = """<!DOCTYPE html>
     document.getElementById('durum').innerText =
       (aktifMod === 'yazici' ? 'Yazici icin yeni gorsel araniyor: ' : 'HD eskiz icin yeni gorsel araniyor: ') + q;
 
-    fetch(`/gorsel_bul?q=${encodeURIComponent(q)}&mod=${aktifMod}&t=${Date.now()}`, {
+    fetch(`/gorsel_bul?q=${encodeURIComponent(q)}&mod=${aktifMod}&kalite=${document.getElementById('kaliteSelect').value}&t=${Date.now()}`, {
       cache: 'no-store'
     })
     .then(r => {
@@ -645,6 +658,7 @@ HTML = """<!DOCTYPE html>
       document.getElementById('durum').innerText = d.mesaj;
       if (d.ok && Array.isArray(d.cizgiler) && d.cizgiler.length) {
         cizgiler = d.cizgiler;
+        aramaGorseliVar = true;
         yenidenCiz();
       } else {
         cizgiler = [];
@@ -663,8 +677,35 @@ HTML = """<!DOCTYPE html>
     });
   }
 
+  function kaliteDegis() {
+    if (sonYuklenenImgData) {
+      sonResmiYenidenIsle();
+      return;
+    }
+    if (!aramaGorseliVar) return;
+    document.getElementById('durum').innerText = 'Yeni kalite seviyesi uygulanıyor...';
+    fetch('/kalite', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        mod: aktifMod,
+        kalite: document.getElementById('kaliteSelect').value
+      })
+    })
+    .then(r => r.json())
+    .then(d => {
+      document.getElementById('durum').innerText = d.mesaj;
+      if (d.ok && d.cizgiler) {
+        cizgiler = d.cizgiler;
+        yenidenCiz();
+      }
+    })
+    .catch(e => document.getElementById('durum').innerText = 'Kalite hatası: ' + e.message);
+  }
+
   function galeriYukle(input) {
     if (!input.files || !input.files[0]) return;
+    aramaGorseliVar = false;
     const reader = new FileReader();
     reader.onload = e => {
       sonYuklenenImgData = e.target.result;
@@ -780,7 +821,8 @@ class Handler(BaseHTTPRequestHandler):
         elif p.path == "/gorsel_bul":
             q = qs.get("q", [""])[0]
             mod = qs.get("mod", ["yazici"])[0]
-            cizgiler, mesaj = internetten_gorsel_cek(q, mod)
+            kalite = qs.get("kalite", ["orta"])[0]
+            cizgiler, mesaj = internetten_gorsel_cek(q, mod, kalite)
             durum["mesaj"] = mesaj
             self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
             self.wfile.write(json.dumps({"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}).encode("utf-8"))
@@ -843,6 +885,26 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if path == "/kalite":
+            try:
+                if not son_gorsel_bytes:
+                    raise ValueError("Yeniden islenecek arama gorseli bulunamadi.")
+                mod = veri.get("mod", "vektor")
+                kalite = veri.get("kalite", "orta")
+                cizgiler, etiket = kaliteye_gore_uret(son_gorsel_bytes, mod, kalite)
+                hazir_cizgiler = cizgiler
+                hazir_mod = mod
+                mesaj = f"{etiket}: {kalite.upper()} | {len(cizgiler)} cizgi"
+                durum["mesaj"] = mesaj
+                sonuc = {"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}
+            except Exception as e:
+                sonuc = {"ok": False, "mesaj": f"Kalite isleme hatasi: {str(e)[:100]}"}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps(sonuc).encode("utf-8"))
+            return
+
         if path == "/galeri_isle":
             try:
                 b64 = veri.get("img", "").split(",", 1)[1]
@@ -850,14 +912,8 @@ class Handler(BaseHTTPRequestHandler):
                 mod = veri.get("mod", "yazici")
                 kalite = veri.get("kalite", "orta")
 
-                if mod == "yazici":
-                    satir = 95 if kalite == "dusuk" else (130 if kalite == "orta" else 175)
-                    cizgiler = yazici_modu_uret(ham_bytes, satir_sayisi=satir, tonlama=True)
-                    mesaj = f"Yazici hazir: {len(cizgiler)} cizgi"
-                else:
-                    coz = 180 if kalite == "dusuk" else (240 if kalite == "orta" else 310)
-                    cizgiler = hd_vektor_uret(ham_bytes, cozunurluk=coz)
-                    mesaj = f"HD eskiz hazir: {len(cizgiler)} cizgi"
+                cizgiler, etiket = kaliteye_gore_uret(ham_bytes, mod, kalite)
+                mesaj = f"{etiket} hazir: {len(cizgiler)} cizgi | {kalite.upper()}"
 
                 hazir_cizgiler = cizgiler
                 hazir_mod = mod
