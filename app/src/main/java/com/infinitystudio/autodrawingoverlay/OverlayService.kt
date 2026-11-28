@@ -74,7 +74,7 @@ class OverlayService : Service() {
                     if (!success && attempt < 2) Thread.sleep(600)
                 }
             }
-            runOnUiThread {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
                 Toast.makeText(
                     this,
                     if (success) {
