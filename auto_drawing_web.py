@@ -1,0 +1,657 @@
+import time, threading, subprocess, json, math, io, re, random, base64, urllib.request, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from PIL import Image, ImageOps, ImageFilter
+
+durum = {
+    "mesaj": "Kontrol ediliyor...",
+    "adb_ok": False,
+    "cihaz": "",
+    "bekleme": 6,
+    "hiz_ms": 14,
+    "alan_x": 150,
+    "alan_y": 550,
+    "alan_g": 920,
+    "alan_yuks": 920
+}
+calisiyor = False
+son_sorgu = ""
+son_urller = []
+
+def turkce_cevir(metin):
+    s = metin.strip()
+    try:
+        q = urllib.parse.quote(s)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=tr&tl=en&dt=t&q={q}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            veri = json.loads(r.read().decode("utf-8"))
+            ceviri = "".join([parca[0] for parca in veri[0] if parca[0]]).strip()
+            if ceviri:
+                return ceviri
+    except Exception:
+        pass
+    return s
+
+def gorsel_hazirla(img_bytes, boyut):
+    img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    beyaz = Image.new("RGBA", img.size, (255, 255, 255, 255))
+    img = Image.alpha_composite(beyaz, img).convert("L")
+    img = img.resize((boyut, boyut), Image.Resampling.LANCZOS)
+    return ImageOps.autocontrast(img, cutoff=3)
+
+# ==============================================================================
+# MOD 1: YAZICI (PRINTER / SCANLINE + DITHERING) MOTORU
+# Resmi satir satir tarar, yan yana koyu alanlari yatay cizgi, tonlari nokta basar
+# ==============================================================================
+def yazici_modu_uret(img_bytes, satir_sayisi=135, tonlama=True):
+    img = gorsel_hazirla(img_bytes, satir_sayisi)
+    # Hafif keskinlestirme ile detaylari netlestir
+    img = img.filter(ImageFilter.SHARPEN)
+
+    if tonlama:
+        # Floyd-Steinberg Dithering (Fotograf gercekliginde tonlama)
+        bw = img.convert("1")
+    else:
+        bw = img.point(lambda p: 0 if p < 145 else 255, mode="1")
+
+    yollar = []
+    for y in range(satir_sayisi):
+        x = 0
+        ny = round(0.05 + 0.90 * (y / (satir_sayisi - 1)), 4)
+        while x < satir_sayisi:
+            if bw.getpixel((x, y)) == 0:  # Siyah piksel
+                bas_x = x
+                while x < satir_sayisi and bw.getpixel((x, y)) == 0:
+                    x += 1
+                bit_x = x - 1
+                nx1 = round(0.05 + 0.90 * (bas_x / (satir_sayisi - 1)), 4)
+                nx2 = round(0.05 + 0.90 * (bit_x / (satir_sayisi - 1)), 4)
+                if bit_x == bas_x:
+                    # Tekil nokta vurusu
+                    yollar.append([[nx1, ny], [nx1, ny]])
+                else:
+                    # Kesintisiz yatay tarama cizgisi
+                    yollar.append([[nx1, ny], [nx2, ny]])
+            else:
+                x += 1
+    return yollar
+
+# ==============================================================================
+# MOD 2: YUKSEK KALITELI KARAKALEM ESKIZ / HD VEKTOR MOTORU
+# Golgeleri eler, en ince cizikleri ve konturlari kayipsiz cizgi yoluna cevirir
+# ==============================================================================
+def hd_vektor_uret(img_bytes, cozunurluk=240):
+    img = gorsel_hazirla(img_bytes, cozunurluk)
+    pikseller = list(img.getdata())
+    koyu_orani = sum(1 for p in pikseller if p < 130) / len(pikseller)
+
+    # Renkli veya golgeli bir gorselse Sobel / Contour ile sadece gercek cizikleri cikar
+    if koyu_orani > 0.32:
+        # Cift katmanli kenar tespiti (ince cizikleri kaybetmez, golgeyi atar)
+        kenar1 = img.filter(ImageFilter.FIND_EDGES)
+        kenar2 = img.filter(ImageFilter.CONTOUR)
+        # Iki haritayi birlestir
+        birlesik = Image.new("L", (cozunurluk, cozunurluk), 255)
+        for y in range(2, cozunurluk - 2):
+            for x in range(2, cozunurluk - 2):
+                k1 = kenar1.getpixel((x, y))
+                k2 = 255 - kenar2.getpixel((x, y))
+                deger = max(k1, k2)
+                birlesik.putpixel((x, y), 255 - deger)
+        img = ImageOps.autocontrast(birlesik, cutoff=2)
+        esik = 175
+    else:
+        # Zaten beyaz zemin uzeri karakalem/cizgi sanati ise ince gri cizgileri bile koru
+        esik = 195
+
+    grid = [[0]*cozunurluk for _ in range(cozunurluk)]
+    for y in range(2, cozunurluk - 2):
+        for x in range(2, cozunurluk - 2):
+            if img.getpixel((x, y)) < esik:
+                grid[y][x] = 1
+
+    # Sadece kalin bloklarin icini bosalt, ince detay ciziklere dokunma
+    silinecek = []
+    for y in range(2, cozunurluk - 2):
+        for x in range(2, cozunurluk - 2):
+            if grid[y][x] == 1:
+                if (grid[y-1][x] and grid[y+1][x] and grid[y][x-1] and grid[y][x+1] and
+                    grid[y-1][x-1] and grid[y+1][x+1]):
+                    silinecek.append((x, y))
+    for x, y in silinecek:
+        grid[y][x] = 0
+
+    ziyaret = [[False]*cozunurluk for _ in range(cozunurluk)]
+    yollar = []
+    # Oncelik duz komsularda, sonra caprazlarda (puruzsuz egri takibi)
+    yonler = [(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1)]
+
+    for y in range(2, cozunurluk - 2):
+        for x in range(2, cozunurluk - 2):
+            if grid[y][x] == 1 and not ziyaret[y][x]:
+                yol = []
+                cx, cy = x, y
+                son_dx, son_dy = 0, 0
+                while True:
+                    ziyaret[cy][cx] = True
+                    yol.append((cx, cy))
+                    sonraki = None
+                    # Ayni yonde devam eden cizgiye oncelik ver (titremeyi onler)
+                    sirali_yonler = sorted(
+                        yonler,
+                        key=lambda d: 0 if (d[0] == son_dx and d[1] == son_dy) else 1
+                    )
+                    for dx, dy in sirali_yonler:
+                        nx, ny = cx + dx, cy + dy
+                        if 1 <= nx < cozunurluk - 1 and 1 <= ny < cozunurluk - 1:
+                            if grid[ny][nx] == 1 and not ziyaret[ny][nx]:
+                                sonraki = (nx, ny, dx, dy)
+                                break
+                    if sonraki:
+                        cx, cy, son_dx, son_dy = sonraki
+                    else:
+                        break
+                # Kucuk goz bebegi, kirpik, burun deligi gibi detaylari (len >= 3) koru!
+                if len(yol) >= 3:
+                    yollar.append(yol)
+
+    # En detayli 220 cizgi yoluna kadar izin ver (yuksek kalite)
+    yollar.sort(key=len, reverse=True)
+    yollar = yollar[:220]
+
+    normalize_yollar = []
+    for yol in yollar:
+        # Yuksek hassasiyetli ornekleme (her 2 pikselde bir)
+        secili = [yol[0]] + [yol[i] for i in range(2, len(yol)-1, 2)] + [yol[-1]]
+        norm = []
+        for px, py in secili:
+            nx = round(0.05 + 0.90 * (px / (cozunurluk - 1)), 4)
+            ny = round(0.05 + 0.90 * (py / (cozunurluk - 1)), 4)
+            if not norm or math.hypot(nx - norm[-1][0], ny - norm[-1][1]) > 0.008:
+                norm.append([nx, ny])
+        if len(norm) >= 2:
+            normalize_yollar.append(norm)
+
+    return normalize_yollar
+
+def internetten_gorsel_cek(sorgu, mod):
+    global son_sorgu, son_urller
+    ingilizce = turkce_cevir(sorgu)
+    if mod == "yazici":
+        arama_terimi = f"{ingilizce} portrait illustration high contrast"
+        filtre = ""
+    else:
+        arama_terimi = f"{ingilizce} pencil sketch line art drawing"
+        filtre = "&qft=+filterui:photo-linedrawing"
+
+    try:
+        anahtar = f"{sorgu}_{mod}"
+        if anahtar != son_sorgu or not son_urller:
+            q = urllib.parse.quote(arama_terimi)
+            url = f"https://www.bing.com/images/search?q={q}{filtre}&form=IRFLTR"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Xiaomi) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9"
+            })
+            with urllib.request.urlopen(req, timeout=10) as r:
+                html = r.read().decode("utf-8", errors="ignore")
+
+            bulunanlar = re.findall(r'murl&quot;:&quot;(https?://[^&]+?)&quot;', html)
+            if not bulunanlar:
+                bulunanlar = re.findall(r'src="(https://tse\d+\.mm\.bing\.net/th\?id=[^"]+)"', html)
+
+            temiz = []
+            for u in bulunanlar:
+                uc = u.replace("\\/", "/")
+                if uc not in temiz:
+                    temiz.append(uc)
+
+            son_sorgu = anahtar
+            son_urller = temiz[:12]
+
+        if not son_urller:
+            return None, f"'{sorgu}' icin gorsel bulunamadi."
+
+        deneme = son_urller[:]
+        random.shuffle(deneme)
+
+        for img_url in deneme[:5]:
+            try:
+                req_img = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req_img, timeout=8) as r_img:
+                    veri = r_img.read()
+                if mod == "yazici":
+                    yollar = yazici_modu_uret(veri, satir_sayisi=130, tonlama=True)
+                else:
+                    yollar = hd_vektor_uret(veri, cozunurluk=240)
+                if yollar and len(yollar) >= 6:
+                    etiket = "YAZICI BASKI" if mod == "yazici" else "HD ESKIZ"
+                    return yollar, f"{etiket} Hazir: {sorgu.upper()} ({len(yollar)} vurus)"
+            except Exception:
+                continue
+
+        return None, "Gorsel indirilemedi, tekrar basip digerini deneyin."
+    except Exception as e:
+        return None, f"Arama Hatasi: {str(e)[:45]}"
+
+def adb_kontrol():
+    try:
+        out = subprocess.check_output(["adb", "devices"], text=True, timeout=3)
+        satirlar = [s.split()[0] for s in out.splitlines()[1:] if s.strip() and "\tdevice" in s]
+        secili = next((c for c in satirlar if ":" in c), satirlar[0] if satirlar else "")
+        durum["adb_ok"] = bool(secili)
+        durum["cihaz"] = secili
+        if secili and "HATA" not in durum["mesaj"] and "CIZILIYOR" not in durum["mesaj"] and "BASILIYOR" not in durum["mesaj"]:
+            durum["mesaj"] = f"Hazir ({secili})"
+        elif not secili:
+            durum["mesaj"] = "ADB Bagli Degil!"
+        return bool(secili)
+    except Exception:
+        durum["adb_ok"] = False
+        return False
+
+adb_kontrol()
+
+def cizim_yap(cizgiler, mod="vektor"):
+    global calisiyor
+    if calisiyor or not adb_kontrol():
+        return
+    if not cizgiler:
+        durum["mesaj"] = "HATA: Tuval bos! Once resim sec veya ara."
+        return
+
+    calisiyor = True
+    cihaz = durum["cihaz"]
+    try:
+        for kalan in range(int(durum["bekleme"]), 0, -1):
+            durum["mesaj"] = f"UYGULAMAYA GEC! {kalan} sn sonra basliyor..."
+            time.sleep(1)
+
+        durum["mesaj"] = "YAZICI BASIYOR... Dokunma!" if mod == "yazici" else "HD ESKIZ CIZILIYOR... Dokunma!"
+
+        ax = int(durum["alan_x"])
+        ay = int(durum["alan_y"])
+        ag = int(durum["alan_g"])
+        ayuks = int(durum["alan_yuks"])
+        hiz = int(durum["hiz_ms"])
+
+        komutlar = []
+        for yol in cizgiler:
+            if len(yol) < 2:
+                continue
+            # Yazici modunda tek nokta vurusu kontrolu (baslangic == bitis)
+            if mod == "yazici" and len(yol) == 2 and yol[0] == yol[1]:
+                px = int(ax + yol[0][0] * ag)
+                py = int(ay + yol[0][1] * ayuks)
+                komutlar.append(f"input swipe {px} {py} {px} {py} 12")
+                continue
+
+            for i in range(len(yol) - 1):
+                x1 = int(ax + yol[i][0] * ag)
+                y1 = int(ay + yol[i][1] * ayuks)
+                x2 = int(ax + yol[i+1][0] * ag)
+                y2 = int(ay + yol[i+1][1] * ayuks)
+                mesafe_px = math.hypot(x2 - x1, y2 - y1)
+                sure = max(10, int(hiz * (1 + mesafe_px / 350.0))) if mod == "yazici" else hiz
+                komutlar.append(f"input swipe {x1} {y1} {x2} {y2} {sure}")
+            if mod != "yazici":
+                komutlar.append("sleep 0.02")
+
+        p = subprocess.Popen(
+            ["adb", "-s", cihaz, "shell"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+        out, err = p.communicate("\n".join(komutlar) + "\nexit\n")
+        cikti = (out + err).strip()
+
+        if "SecurityException" in cikti or "INJECT_EVENTS" in cikti:
+            durum["mesaj"] = "HATA: USB Guvenlik Ayari Kapali!"
+        else:
+            durum["mesaj"] = f"TAMAMLANDI! ({len(komutlar)} vurus)"
+    except Exception as e:
+        durum["mesaj"] = f"HATA: {str(e)[:55]}"
+    finally:
+        calisiyor = False
+
+HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<style>
+  body { background:#0d1015; color:#fff; font-family:sans-serif; margin:8px; text-align:center; }
+  .ust { background:#182c25; padding:8px; border-radius:10px; margin-bottom:7px; border:1px solid #27ae60; }
+  .uyari { background:#3b1414; border-color:#c0392b; }
+  .sayim { background:#3b2e0a; border-color:#f1c40f; }
+  #durum { color:#00ffcc; font-weight:bold; font-size:12px; }
+
+  /* IKI SECENEKLI MOD SEKMELERI */
+  .mod-sekmeler { display:flex; gap:6px; margin-bottom:8px; }
+  .sekme { flex:1; padding:10px 6px; border-radius:9px; border:2px solid #2c3e50; background:#161b22; color:#aaa; font-weight:bold; font-size:12px; cursor:pointer; }
+  .sekme.aktif-yazici { background:#1b3a4b; border-color:#00d2ff; color:#fff; box-shadow:0 0 10px rgba(0,210,255,0.25); }
+  .sekme.aktif-vektor { background:#2d1b4b; border-color:#a55eea; color:#fff; box-shadow:0 0 10px rgba(165,94,234,0.25); }
+  .sekme span { display:block; font-size:10px; font-weight:normal; opacity:0.8; margin-top:2px; }
+
+  .arama-bar { display:flex; gap:5px; margin-bottom:7px; }
+  .arama-bar input { flex:1; background:#1c2026; color:#fff; border:1px solid #3498db; border-radius:8px; padding:9px; font-size:13px; }
+  .btn-getir { background:#2980b9; color:#fff; border:none; border-radius:8px; padding:0 12px; font-weight:bold; font-size:12px; }
+
+  canvas { background:#ffffff; border:2px solid #3498db; border-radius:10px; touch-action:none; width:100%; max-width:320px; aspect-ratio:1/1; display:block; margin:0 auto 7px auto; }
+  .satir { display:flex; gap:5px; justify-content:center; margin-bottom:7px; flex-wrap:wrap; }
+  button, select, label.btn-galeri { background:#222730; color:#fff; border:1px solid #444; border-radius:8px; padding:8px 9px; font-size:12px; font-weight:bold; cursor:pointer; }
+  .btn-baslat { background:#27ae60; border:none; flex:1; font-size:13px; }
+  .btn-temizle { background:#c0392b; border:none; }
+  label.btn-galeri { background:#d35400; border:none; font-size:11px; padding:8px 10px; }
+  .ayar-kutu { background:#161920; padding:6px; border-radius:8px; font-size:11px; color:#bbb; }
+  .ayar-kutu input { width:46px; padding:4px; text-align:center; background:#222730; color:#fff; border:1px solid #444; border-radius:6px; }
+</style>
+</head>
+<body>
+  <div class="ust" id="ustKutu">
+    <div id="durum">Kontrol ediliyor...</div>
+  </div>
+
+  <!-- 1. VE 2. SECENEK SEKMELERI -->
+  <div class="mod-sekmeler">
+    <div class="sekme aktif-yazici" id="tabYazici" onclick="modSec('yazici')">
+      1. YAZICI MODU
+      <span>Nokta Vurus & Gercekci Baski</span>
+    </div>
+    <div class="sekme" id="tabVektor" onclick="modSec('vektor')">
+      2. HD VEKTOR ESKIZ
+      <span>Karakalem & Ince Cizikler</span>
+    </div>
+  </div>
+
+  <div class="arama-bar">
+    <input type="text" id="istek" placeholder="Ne basilsin/cizilsin? (orn: biyikli cocuk, aslan)" onkeydown="if(event.key==='Enter') internetGetir()">
+    <button class="btn-getir" id="btnGetir" onclick="internetGetir()">YAZICI ICIN BUL</button>
+  </div>
+
+  <canvas id="tuval" width="320" height="320"></canvas>
+
+  <div class="satir">
+    <label class="btn-galeri">Galeriden Resim Sec
+      <input type="file" accept="image/*" style="display:none" onchange="galeriYukle(this)">
+    </label>
+    <select id="kaliteSelect" onchange="sonResmiYenidenIsle()">
+      <option value="dusuk">Hizli / Seyrek</option>
+      <option value="orta" selected>Normal Kalite</option>
+      <option value="yuksek">Ultra HD Detay</option>
+    </select>
+  </div>
+
+  <div class="satir">
+    <button class="btn-temizle" onclick="temizle()">Temizle</button>
+    <button class="btn-baslat" id="btnBaslat" onclick="gonder()">YAZICI BASKISINI BASLAT (6 SN)</button>
+  </div>
+
+  <div class="ayar-kutu">
+    <div class="satir" style="margin-bottom:4px;">
+      <span>Bekle:
+        <select id="bekle" onchange="ayarKaydet()">
+          <option value="3">3s</option>
+          <option value="6" selected>6s</option>
+          <option value="8">8s</option>
+        </select>
+      </span>
+      <span>Vurus Hizi(ms):
+        <select id="hiz" onchange="ayarKaydet()">
+          <option value="8">Cok Hizli(8)</option>
+          <option value="14" selected>Normal(14)</option>
+          <option value="25">Yavas(25)</option>
+        </select>
+      </span>
+    </div>
+    <div>
+      Alan X:<input id="ax" type="number" value="150" onchange="ayarKaydet()">
+      Y:<input id="ay" type="number" value="550" onchange="ayarKaydet()">
+      Boyut:<input id="ag" type="number" value="920" onchange="ayarKaydet()">
+    </div>
+  </div>
+
+<script>
+  const cv = document.getElementById('tuval');
+  const ctx = cv.getContext('2d');
+  ctx.strokeStyle = '#111111';
+  ctx.fillStyle = '#111111';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  let aktifMod = 'yazici';
+  let ciziyor = false;
+  let cizgiler = [];
+  let aktifYol = [];
+  let sonNokta = null;
+  let sonYuklenenImgData = null;
+
+  function modSec(mod) {
+    aktifMod = mod;
+    const tY = document.getElementById('tabYazici');
+    const tV = document.getElementById('tabVektor');
+    const bG = document.getElementById('btnGetir');
+    const bB = document.getElementById('btnBaslat');
+
+    if (mod === 'yazici') {
+      tY.className = 'sekme aktif-yazici';
+      tV.className = 'sekme';
+      bG.innerText = 'YAZICI ICIN BUL';
+      bG.style.background = '#0097e6';
+      bB.innerText = 'YAZICI BASKISINI BASLAT (6 SN)';
+      cv.style.borderColor = '#00d2ff';
+    } else {
+      tY.className = 'sekme';
+      tV.className = 'sekme aktif-vektor';
+      bG.innerText = 'HD ESKIZ BUL';
+      bG.style.background = '#8e44ad';
+      bB.innerText = 'HD ESKIZI CIZDIR (6 SN)';
+      cv.style.borderColor = '#a55eea';
+    }
+    if (sonYuklenenImgData) {
+      sonResmiYenidenIsle();
+    }
+  }
+
+  function posAl(e) {
+    const r = cv.getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    const x = (t.clientX - r.left) / r.width;
+    const y = (t.clientY - r.top) / r.height;
+    return [Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))];
+  }
+
+  cv.addEventListener('pointerdown', e => {
+    ciziyor = true;
+    const p = posAl(e);
+    aktifYol = [p];
+    sonNokta = p;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(p[0]*cv.width, p[1]*cv.height);
+  });
+
+  cv.addEventListener('pointermove', e => {
+    if (!ciziyor) return;
+    const p = posAl(e);
+    if (Math.hypot(p[0]-sonNokta[0], p[1]-sonNokta[1]) > 0.012) {
+      aktifYol.push(p);
+      ctx.lineTo(p[0]*cv.width, p[1]*cv.height);
+      ctx.stroke();
+      sonNokta = p;
+    }
+  });
+
+  window.addEventListener('pointerup', () => {
+    if (ciziyor) {
+      ciziyor = false;
+      if (aktifYol.length > 0) cizgiler.push(aktifYol);
+      aktifYol = [];
+    }
+  });
+
+  function yenidenCiz() {
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.lineWidth = aktifMod === 'yazici' ? 1.4 : 1.7;
+    for (const yol of cizgiler) {
+      if (yol.length === 0) continue;
+      if (yol.length === 2 && yol[0][0] === yol[1][0] && yol[0][1] === yol[1][1]) {
+        ctx.fillRect(yol[0][0]*cv.width, yol[0][1]*cv.height, 1.6, 1.6);
+        continue;
+      }
+      ctx.beginPath();
+      ctx.moveTo(yol[0][0]*cv.width, yol[0][1]*cv.height);
+      for (let i = 1; i < yol.length; i++) {
+        ctx.lineTo(yol[i][0]*cv.width, yol[i][1]*cv.height);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function temizle() {
+    cizgiler = [];
+    sonYuklenenImgData = null;
+    ctx.clearRect(0, 0, cv.width, cv.height);
+  }
+
+  function internetGetir() {
+    const q = document.getElementById('istek').value.trim();
+    if (!q) return;
+    sonYuklenenImgData = null;
+    document.getElementById('durum').innerText = (aktifMod === 'yazici' ? 'Yazici baskisi hazirlaniyor: ' : 'HD Karakalem eskiz araniyor: ') + q + '...';
+    fetch(`/gorsel_bul?q=${encodeURIComponent(q)}&mod=${aktifMod}`)
+      .then(r => r.json())
+      .then(d => {
+        document.getElementById('durum').innerText = d.mesaj;
+        if (d.ok && d.cizgiler) {
+          cizgiler = d.cizgiler;
+          yenidenCiz();
+        }
+      });
+  }
+
+  function galeriYukle(input) {
+    if (!input.files || !input.files[0]) return;
+    const reader = new FileReader();
+    reader.onload = e => {
+      sonYuklenenImgData = e.target.result;
+      sonResmiYenidenIsle();
+    };
+    reader.readAsDataURL(input.files[0]);
+  }
+
+  function sonResmiYenidenIsle() {
+    if (!sonYuklenenImgData) return;
+    const kalite = document.getElementById('kaliteSelect').value;
+    document.getElementById('durum').innerText = 'Resim isleniyor (' + aktifMod.toUpperCase() + ')...';
+    fetch('/galeri_isle', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({img: sonYuklenenImgData, mod: aktifMod, kalite: kalite})
+    })
+    .then(r => r.json())
+    .then(d => {
+      document.getElementById('durum').innerText = d.mesaj;
+      if (d.ok && d.cizgiler) {
+        cizgiler = d.cizgiler;
+        yenidenCiz();
+      }
+    });
+  }
+
+  function ayarKaydet() {
+    const b = document.getElementById('bekle').value;
+    const h = document.getElementById('hiz').value;
+    const ax = document.getElementById('ax').value;
+    const ay = document.getElementById('ay').value;
+    const ag = document.getElementById('ag').value;
+    fetch(`/ayar?bekle=${b}&hiz=${h}&ax=${ax}&ay=${ay}&ag=${ag}`);
+  }
+
+  function gonder() {
+    fetch('/ciz', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({cizgiler: cizgiler, mod: aktifMod})
+    });
+  }
+
+  setInterval(() => {
+    fetch('/durum').then(r => r.json()).then(d => {
+      const txt = document.getElementById('durum').innerText;
+      if (!txt.includes('hazirlaniyor') && !txt.includes('araniyor') && !txt.includes('isleniyor')) {
+        document.getElementById('durum').innerText = d.mesaj;
+      }
+      const kutu = document.getElementById('ustKutu');
+      if (!d.adb_ok || d.mesaj.includes('HATA') || d.mesaj.includes('Hatasi') || d.mesaj.includes('bulunamadi')) kutu.className = 'ust uyari';
+      else if (d.mesaj.includes('UYGULAMAYA GEC')) kutu.className = 'ust sayim';
+      else kutu.className = 'ust';
+    });
+  }, 500);
+</script>
+</body>
+</html>"""
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args): pass
+    def do_GET(self):
+        p = urlparse(self.path)
+        qs = parse_qs(p.query)
+        if p.path == "/":
+            self.send_response(200); self.send_header("Content-type", "text/html; charset=utf-8"); self.end_headers()
+            self.wfile.write(HTML.encode("utf-8"))
+        elif p.path == "/durum":
+            self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps(durum).encode("utf-8"))
+        elif p.path == "/gorsel_bul":
+            q = qs.get("q", [""])[0]
+            mod = qs.get("mod", ["yazici"])[0]
+            cizgiler, mesaj = internetten_gorsel_cek(q, mod)
+            durum["mesaj"] = mesaj
+            self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}).encode("utf-8"))
+        elif p.path == "/ayar":
+            durum["bekleme"] = int(qs.get("bekle", ["6"])[0])
+            durum["hiz_ms"] = int(qs.get("hiz", ["14"])[0])
+            durum["alan_x"] = int(qs.get("ax", ["150"])[0])
+            durum["alan_y"] = int(qs.get("ay", ["550"])[0])
+            durum["alan_g"] = int(qs.get("ag", ["920"])[0])
+            durum["alan_yuks"] = int(qs.get("ag", ["920"])[0])
+            self.send_response(200); self.end_headers()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        uzunluk = int(self.headers.get("Content-Length", 0))
+        veri = json.loads(self.rfile.read(uzunluk).decode("utf-8"))
+        if path == "/ciz":
+            mod = veri.get("mod", "vektor")
+            threading.Thread(target=cizim_yap, args=(veri.get("cizgiler", []), mod), daemon=True).start()
+            self.send_response(200); self.end_headers()
+        elif path == "/galeri_isle":
+            try:
+                b64 = veri.get("img", "").split(",", 1)[1]
+                ham_bytes = base64.b64decode(b64)
+                mod = veri.get("mod", "yazici")
+                kalite = veri.get("kalite", "orta")
+
+                if mod == "yazici":
+                    satir = 95 if kalite == "dusuk" else (130 if kalite == "orta" else 175)
+                    cizgiler = yazici_modu_uret(ham_bytes, satir_sayisi=satir, tonlama=True)
+                    mesaj = f"Yazici Baskisi Hazir ({len(cizgiler)} satir/nokta vurusu)"
+                else:
+                    coz = 180 if kalite == "dusuk" else (240 if kalite == "orta" else 310)
+                    cizgiler = hd_vektor_uret(ham_bytes, cozunurluk=coz)
+                    mesaj = f"HD Eskiz Hazir ({len(cizgiler)} karakalem cizgi)"
+
+                durum["mesaj"] = mesaj
+                self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
+                self.wfile.write(json.dumps({"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}).encode("utf-8"))
+            except Exception as e:
+                self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "mesaj": f"Hata: {e}"}).encode("utf-8"))
+
+print("Cift Modlu (1: Yazici Baski | 2: HD Vektor Eskiz) Auto Drawing Aktif -> http://127.0.0.1:8080")
+ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
