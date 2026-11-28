@@ -18,6 +18,7 @@ calisiyor = False
 hazir_cizgiler = []
 hazir_mod = "vektor"
 durdur_event = threading.Event()
+calisma_lock = threading.Lock()
 son_sorgu = ""
 son_urller = []
 
@@ -256,68 +257,87 @@ def adb_kontrol():
 
 adb_kontrol()
 
+
 def cizim_yap(cizgiler, mod="vektor"):
     global calisiyor
-    if calisiyor or not adb_kontrol():
-        return
-    if not cizgiler:
-        durum["mesaj"] = "HATA: Once resim sec veya ara."
-        return
-    calisiyor = True
-    durdur_event.clear()
-    cihaz = durum["cihaz"]
     proc = None
+    vurus = 0
     try:
+        if not adb_kontrol():
+            durum["mesaj"] = "HATA: ADB bagli degil."
+            return
+
+        cihaz = durum["cihaz"]
         for kalan in range(int(durum["bekleme"]), 0, -1):
-            if durdur_event.is_set():
+            if durdur_event.wait(1):
                 durum["mesaj"] = "DURDURULDU"
                 return
-            durum["mesaj"] = f"UYGULAMAYA GEC! {kalan} sn sonra basliyor..."
-            time.sleep(1)
-        durum["mesaj"] = "YAZICI BASIYOR..." if mod == "yazici" else "HD ESKIZ CIZILIYOR..."
-        ax, ay = int(durum["alan_x"]), int(durum["alan_y"])
-        ag, ayuks, hiz = int(durum["alan_g"]), int(durum["alan_yuks"]), int(durum["hiz_ms"])
-        proc = subprocess.Popen(["adb", "-s", cihaz, "shell"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-        vurus = 0
+            durum["mesaj"] = f"UYGULAMAYA GEC! {kalan} sn..."
+
+        ax = int(durum["alan_x"])
+        ay = int(durum["alan_y"])
+        gen = int(durum["alan_g"])
+        yuk = int(durum["alan_yuks"])
+        hiz = int(durum["hiz_ms"])
+
+        durum["mesaj"] = "CIZIM BASLADI..."
         for yol in cizgiler:
             if durdur_event.is_set():
                 break
             if len(yol) < 2:
                 continue
+
             komutlar = []
-            if mod == "yazici" and len(yol) == 2 and yol[0] == yol[1]:
-                x, y = int(ax+yol[0][0]*ag), int(ay+yol[0][1]*ayuks)
-                komutlar.append(f"input swipe {x} {y} {x} {y} 12")
+            if mod == "yazici" and yol[0] == yol[1]:
+                x = int(ax + yol[0][0] * gen)
+                y = int(ay + yol[0][1] * yuk)
+                komutlar.append((x, y, x, y, 12))
             else:
-                for i in range(len(yol)-1):
-                    x1, y1 = int(ax+yol[i][0]*ag), int(ay+yol[i][1]*ayuks)
-                    x2, y2 = int(ax+yol[i+1][0]*ag), int(ay+yol[i+1][1]*ayuks)
+                for i in range(len(yol) - 1):
+                    x1 = int(ax + yol[i][0] * gen)
+                    y1 = int(ay + yol[i][1] * yuk)
+                    x2 = int(ax + yol[i+1][0] * gen)
+                    y2 = int(ay + yol[i+1][1] * yuk)
                     mesafe = math.hypot(x2-x1, y2-y1)
-                    sure = max(10, int(hiz*(1+mesafe/350.0))) if mod == "yazici" else hiz
-                    komutlar.append(f"input swipe {x1} {y1} {x2} {y2} {sure}")
-                if mod != "yazici":
-                    komutlar.append("sleep 0.02")
-            for komut in komutlar:
+                    sure = max(10, int(hiz * (1 + mesafe/350))) if mod == "yazici" else max(10, hiz)
+                    komutlar.append((x1, y1, x2, y2, sure))
+
+            for x1, y1, x2, y2, sure in komutlar:
                 if durdur_event.is_set():
                     break
-                proc.stdin.write(komut + "\n")
-                proc.stdin.flush()
+                proc = subprocess.Popen(
+                    ["adb", "-s", cihaz, "shell", "input", "swipe",
+                     str(x1), str(y1), str(x2), str(y2), str(sure)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+                while proc.poll() is None:
+                    if durdur_event.wait(0.02):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        break
+                if durdur_event.is_set():
+                    break
                 vurus += 1
+
+            if durdur_event.wait(0.02):
+                break
+
         if durdur_event.is_set():
-            proc.terminate()
             durum["mesaj"] = f"DURDURULDU ({vurus} vurus)"
         else:
-            proc.stdin.write("exit\n")
-            proc.stdin.flush()
-            proc.wait()
-            durum["mesaj"] = f"TAMAMLANDI! ({vurus} vurus)"
+            durum["mesaj"] = f"TAMAMLANDI ({vurus} vurus)"
+
     except Exception as e:
-        durum["mesaj"] = f"HATA: {str(e)[:55]}"
+        durum["mesaj"] = f"HATA: {str(e)[:70]}"
     finally:
         if proc and proc.poll() is None:
             proc.terminate()
-        calisiyor = False
-
+        with calisma_lock:
+            calisiyor = False
 HTML = """<!DOCTYPE html>
 <html>
 <head>
@@ -626,31 +646,60 @@ class Handler(BaseHTTPRequestHandler):
             durum["alan_x"] = int(qs.get("ax", ["150"])[0])
             durum["alan_y"] = int(qs.get("ay", ["550"])[0])
             durum["alan_g"] = int(qs.get("ag", ["920"])[0])
-            durum["alan_yuks"] = int(qs.get("ag", ["920"])[0])
-            self.send_response(200); self.end_headers()
+            durum["alan_yuks"] = int(qs.get("ayuks", [qs.get("ag", ["920"])[0]])[0])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+
 
     def do_POST(self):
-        global hazir_cizgiler, hazir_mod
+        global hazir_cizgiler, hazir_mod, calisiyor
+
         path = urlparse(self.path).path
+
         if path == "/overlay/stop":
             durdur_event.set()
-            self.send_response(200); self.end_headers()
+            durum["mesaj"] = "Durdurma istendi..."
+            self.send_response(200)
+            self.end_headers()
             return
+
         if path == "/overlay/start":
-            if hazir_cizgiler and not calisiyor:
-                durdur_event.clear()
-                threading.Thread(target=cizim_yap, args=(hazir_cizgiler, hazir_mod), daemon=True).start()
-            self.send_response(200); self.end_headers(); return
+            with calisma_lock:
+                if calisiyor:
+                    durum["mesaj"] = "Cizim zaten devam ediyor."
+                elif not hazir_cizgiler:
+                    durum["mesaj"] = "Once uygulamada resim hazirla."
+                else:
+                    durdur_event.clear()
+                    calisiyor = True
+                    threading.Thread(
+                        target=cizim_yap,
+                        args=(hazir_cizgiler[:], hazir_mod),
+                        daemon=True
+                    ).start()
+            self.send_response(200)
+            self.end_headers()
+            return
 
         uzunluk = int(self.headers.get("Content-Length", 0))
-        veri = json.loads(self.rfile.read(uzunluk).decode("utf-8")) if uzunluk else {}
+        try:
+            veri = json.loads(self.rfile.read(uzunluk).decode("utf-8")) if uzunluk else {}
+        except Exception:
+            veri = {}
+
         if path == "/ciz":
             hazir_cizgiler = veri.get("cizgiler", [])
             hazir_mod = veri.get("mod", "vektor")
-            self.send_response(200); self.end_headers()
-        durum["mesaj"] = "Çizim hazır. Uygulamadaki Başlat düğmesine basın."
-        self.send_response(200); self.end_headers()
-        elif path == "/galeri_isle":
+            durum["mesaj"] = (
+                "Cizim hazir. Baslat dugmesine bas."
+                if hazir_cizgiler else "HATA: Cizilecek cizgi yok."
+            )
+            self.send_response(200)
+            self.end_headers()
+            return
+
+        if path == "/galeri_isle":
             try:
                 b64 = veri.get("img", "").split(",", 1)[1]
                 ham_bytes = base64.b64decode(b64)
@@ -660,20 +709,26 @@ class Handler(BaseHTTPRequestHandler):
                 if mod == "yazici":
                     satir = 95 if kalite == "dusuk" else (130 if kalite == "orta" else 175)
                     cizgiler = yazici_modu_uret(ham_bytes, satir_sayisi=satir, tonlama=True)
-                    mesaj = f"Yazici Baskisi Hazir ({len(cizgiler)} satir/nokta vurusu)"
+                    mesaj = f"Yazici hazir: {len(cizgiler)} cizgi"
                 else:
                     coz = 180 if kalite == "dusuk" else (240 if kalite == "orta" else 310)
                     cizgiler = hd_vektor_uret(ham_bytes, cozunurluk=coz)
-                    mesaj = f"HD Eskiz Hazir ({len(cizgiler)} karakalem cizgi)"
+                    mesaj = f"HD eskiz hazir: {len(cizgiler)} cizgi"
 
                 hazir_cizgiler = cizgiler
                 hazir_mod = mod
                 durum["mesaj"] = mesaj
-                self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
-                self.wfile.write(json.dumps({"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}).encode("utf-8"))
+                sonuc = {"ok": bool(cizgiler), "mesaj": mesaj, "cizgiler": cizgiler}
             except Exception as e:
-                self.send_response(200); self.send_header("Content-type", "application/json"); self.end_headers()
-                self.wfile.write(json.dumps({"ok": False, "mesaj": f"Hata: {e}"}).encode("utf-8"))
+                sonuc = {"ok": False, "mesaj": f"Resim isleme hatasi: {str(e)[:100]}"}
 
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(json.dumps(sonuc).encode("utf-8"))
+            return
+
+        self.send_response(404)
+        self.end_headers()
 print("Cift Modlu (1: Yazici Baski | 2: HD Vektor Eskiz) Auto Drawing Aktif -> http://127.0.0.1:8080")
 ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever()
