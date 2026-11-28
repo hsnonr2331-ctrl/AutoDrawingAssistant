@@ -288,19 +288,28 @@ def cizim_yap(cizgiler, mod="vektor"):
                 continue
 
             komutlar = []
-            if mod == "yazici" and yol[0] == yol[1]:
-                x = int(ax + yol[0][0] * gen)
-                y = int(ay + yol[0][1] * yuk)
-                komutlar.append((x, y, x, y, 12))
+            if mod == "yazici":
+                # Yazici: tek dokunus, ilk noktadan son noktaya tek hareket.
+                if len(yol) == 2 and yol[0] == yol[1]:
+                    x = int(ax + yol[0][0] * gen)
+                    y = int(ay + yol[0][1] * yuk)
+                    komutlar.append((x, y, x, y, 12))
+                else:
+                    x1 = int(ax + yol[0][0] * gen)
+                    y1 = int(ay + yol[0][1] * yuk)
+                    x2 = int(ax + yol[-1][0] * gen)
+                    y2 = int(ay + yol[-1][1] * yuk)
+                    mesafe = math.hypot(x2-x1, y2-y1)
+                    sure = max(10, int(hiz * (1 + mesafe/350)))
+                    komutlar.append((x1, y1, x2, y2, sure))
             else:
+                # HD vektor: tum ara noktalar korunur.
                 for i in range(len(yol) - 1):
                     x1 = int(ax + yol[i][0] * gen)
                     y1 = int(ay + yol[i][1] * yuk)
                     x2 = int(ax + yol[i+1][0] * gen)
                     y2 = int(ay + yol[i+1][1] * yuk)
-                    mesafe = math.hypot(x2-x1, y2-y1)
-                    sure = max(10, int(hiz * (1 + mesafe/350))) if mod == "yazici" else max(10, hiz)
-                    komutlar.append((x1, y1, x2, y2, sure))
+                    komutlar.append((x1, y1, x2, y2, max(10, hiz)))
 
             for x1, y1, x2, y2, sure in komutlar:
                 if durdur_event.is_set():
