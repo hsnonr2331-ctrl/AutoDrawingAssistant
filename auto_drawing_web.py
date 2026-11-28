@@ -179,79 +179,127 @@ def hd_vektor_uret(img_bytes, cozunurluk=240):
 
     return normalize_yollar
 
+
 def internetten_gorsel_cek(sorgu, mod):
     import html
     global son_sorgu, son_urller
 
-    sorgu = sorgu.strip()
+    sorgu=sorgu.strip()
     if not sorgu:
-        return None, "Arama kelimesi bos."
+        return None,"Arama kelimesi bos."
 
-    ingilizce = turkce_cevir(sorgu)
-    if mod == "yazici":
-        arama_terimi = f"{ingilizce} portrait illustration high contrast"
-        filtre = ""
+    ingilizce=turkce_cevir(sorgu)
+    ekler=[
+        "",
+        "game asset",
+        "in game model",
+        "3d render",
+        "concept art",
+        "isolated object",
+        "high detail reference",
+        "icon"
+    ]
+    if mod=="vektor":
+        ekler += ["pencil sketch","line art","black white drawing"]
+
+    adaylar=[]
+    gorulen=set()
+
+    def ekle(u):
+        u=html.unescape(str(u or "")).replace("\\/","/")
+        if u.startswith("http") and u not in gorulen:
+            gorulen.add(u)
+            adaylar.append(u)
+
+    # OPENVERSE - acik lisansli genis gorsel arsivi
+    for ek in ekler[:6]:
+        try:
+            q=urllib.parse.quote((ingilizce+" "+ek).strip())
+            url=f"https://api.openverse.org/v1/images/?q={q}&page_size=20"
+            req=urllib.request.Request(url,headers={"User-Agent":"AutoDrawingAssistant/2.0"})
+            with urllib.request.urlopen(req,timeout=12) as r:
+                data=json.loads(r.read().decode("utf-8"))
+            for item in data.get("results",[]):
+                ekle(item.get("url"))
+                ekle(item.get("thumbnail"))
+        except Exception:
+            pass
+
+    # WIKIMEDIA COMMONS
+    for ek in ekler[:5]:
+        try:
+            q=urllib.parse.quote((ingilizce+" "+ek).strip())
+            url=("https://commons.wikimedia.org/w/api.php?action=query"
+                 "&generator=search&gsrnamespace=6&gsrlimit=20"
+                 "&prop=imageinfo&iiprop=url&iiurlwidth=900&format=json"
+                 "&origin=*&gsrsearch="+q)
+            req=urllib.request.Request(url,headers={"User-Agent":"AutoDrawingAssistant/2.0"})
+            with urllib.request.urlopen(req,timeout=12) as r:
+                data=json.loads(r.read().decode("utf-8"))
+            for item in data.get("query",{}).get("pages",{}).values():
+                info=(item.get("imageinfo") or [{}])[0]
+                ekle(info.get("thumburl") or info.get("url"))
+        except Exception:
+            pass
+
+    # BING IMAGES - genel internet aramasi
+    bing_terms=[ingilizce]
+    if mod=="vektor":
+        bing_terms += [ingilizce+" pencil sketch",ingilizce+" line drawing"]
     else:
-        arama_terimi = f"{ingilizce} pencil sketch line drawing"
-        filtre = "&qft=+filterui:photo-linedrawing"
+        bing_terms += [ingilizce+" game asset",ingilizce+" detailed object"]
 
-    try:
-        q = urllib.parse.quote_plus(arama_terimi)
-        url = f"https://www.bing.com/images/search?q={q}{filtre}&form=HDRSC3&first=1"
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8"
-        })
-        with urllib.request.urlopen(req, timeout=15) as r:
-            page = r.read().decode("utf-8", errors="ignore")
+    for term in bing_terms:
+        try:
+            q=urllib.parse.quote_plus(term)
+            url=f"https://www.bing.com/images/search?q={q}&form=HDRSC3&first=1"
+            req=urllib.request.Request(url,headers={
+                "User-Agent":"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
+            })
+            with urllib.request.urlopen(req,timeout=12) as r:
+                page=r.read().decode("utf-8",errors="ignore")
+            for raw in re.findall(r'"murl"\s*:\s*"([^"]+)"',page,re.I):
+                ekle(urllib.parse.unquote(raw.replace("\\/","/")))
+        except Exception:
+            pass
 
-        bulunanlar = []
-        patterns = [
-            r'"murl"\s*:\s*"([^"]+)"',
-            r'murl&quot;:&quot;(https?://[^&]+?)&quot;',
-            r'"imgurl"\s*:\s*"([^"]+)"'
-        ]
-        for pattern in patterns:
-            for raw in re.findall(pattern, page, re.I):
-                u = html.unescape(raw).replace("\\/", "/")
-                u = urllib.parse.unquote(u)
-                if u.startswith("http") and u not in bulunanlar:
-                    bulunanlar.append(u)
+    son_sorgu=f"{sorgu}_{mod}"
+    son_urller=adaylar[:]
 
-        son_sorgu = f"{sorgu}_{mod}"
-        son_urller = bulunanlar[:]
-        if not bulunanlar:
-            return None, f"'{sorgu}' icin yeni gorsel bulunamadi."
+    if not adaylar:
+        return None,f"'{sorgu}' icin kaynaklarda gorsel bulunamadi."
 
-        for img_url in bulunanlar[:18]:
-            try:
-                req_img = urllib.request.Request(img_url, headers={
-                    "User-Agent": "Mozilla/5.0",
-                    "Referer": "https://www.bing.com/"
-                })
-                with urllib.request.urlopen(req_img, timeout=10) as r_img:
-                    veri = r_img.read(12 * 1024 * 1024 + 1)
-                if len(veri) > 12 * 1024 * 1024:
-                    continue
-
-                Image.open(io.BytesIO(veri)).verify()
-
-                if mod == "yazici":
-                    yollar = yazici_modu_uret(veri, satir_sayisi=130, tonlama=True)
-                    etiket = "YAZICI BASKI"
-                else:
-                    yollar = hd_vektor_uret(veri, cozunurluk=240)
-                    etiket = "HD ESKIZ"
-
-                if yollar and len(yollar) >= 6:
-                    return yollar, f"{etiket}: {sorgu.upper()} - {len(yollar)} cizgi"
-            except Exception:
+    # Ayni nesne icin farkli kaynaklardan gelen gorselleri sirayla dene.
+    denenmis=0
+    for img_url in adaylar[:45]:
+        try:
+            req=urllib.request.Request(img_url,headers={
+                "User-Agent":"Mozilla/5.0",
+                "Referer":"https://commons.wikimedia.org/"
+            })
+            with urllib.request.urlopen(req,timeout=9) as r:
+                veri=r.read(12*1024*1024+1)
+            if len(veri)>12*1024*1024:
                 continue
 
-        return None, f"'{sorgu}' icin uygun gorsel islenemedi."
-    except Exception as e:
-        return None, f"Gorsel arama hatasi: {str(e)[:90]}"
+            im=Image.open(io.BytesIO(veri))
+            im.verify()
+            denenmis+=1
+
+            if mod=="yazici":
+                yollar=yazici_modu_uret(veri,satir_sayisi=130,tonlama=True)
+                etiket="YAZICI"
+            else:
+                yollar=hd_vektor_uret(veri,cozunurluk=240)
+                etiket="HD ESKIZ"
+
+            if yollar and len(yollar)>=6:
+                return yollar,f"{etiket}: {sorgu.upper()} | {len(yollar)} cizgi | {denenmis}. kaynak"
+
+        except Exception:
+            continue
+
+    return None,f"'{sorgu}' icin {len(adaylar)} aday bulundu ancak uygun gorsel islenemedi."
 
 def adb_kontrol():
     try:
