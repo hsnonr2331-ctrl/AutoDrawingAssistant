@@ -5,57 +5,54 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Button
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
-    private fun isBrowserLaunch() = intent?.data?.scheme == "autodrawing"
+    private lateinit var web: WebView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 48, 32, 32)
-        }
-        box.addView(TextView(this).apply {
-            text = "Auto Drawing – Yüzen Kontrol"
-            textSize = 22f
-        })
-        box.addView(TextView(this).apply {
-            text = "Diğer uygulamaların üzerinde görünme iznini aç."
-            textSize = 16f
-        })
-        box.addView(Button(this).apply {
-            text = "İzni ver / Aç"
-            setOnClickListener {
-                if (!Settings.canDrawOverlays(this@MainActivity)) {
-                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                } else startOverlay()
+
+        web = WebView(this)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.allowFileAccess = false
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                return handleUrl(request.url)
             }
-        })
-        box.addView(Button(this).apply {
-            text = "Kontrol penceresini göster"
-            setOnClickListener { startOverlay() }
-        })
-        setContentView(box)
-
-        if (isBrowserLaunch() && !Settings.canDrawOverlays(this)) {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                return handleUrl(Uri.parse(url))
+            }
         }
+        setContentView(web)
+        web.loadUrl("http://127.0.0.1:8080")
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (Settings.canDrawOverlays(this) &&
-            (isBrowserLaunch() || intent.getBooleanExtra("show_overlay", false))) {
-            startOverlay()
+    private fun handleUrl(uri: Uri): Boolean {
+        if (uri.scheme == "autodrawing") {
+            if (Settings.canDrawOverlays(this)) {
+                startService(Intent(this, OverlayService::class.java))
+            } else {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")))
+            }
+            return true
         }
+        return false
     }
 
-    private fun startOverlay() {
-        if (Settings.canDrawOverlays(this)) {
-            startService(Intent(this, OverlayService::class.java))
-        }
+    override fun onBackPressed() {
+        if (::web.isInitialized && web.canGoBack()) web.goBack()
+        else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        if (::web.isInitialized) web.destroy()
+        super.onDestroy()
     }
 }

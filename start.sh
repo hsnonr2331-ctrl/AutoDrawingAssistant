@@ -40,4 +40,4 @@ if ! curl -fsS http://127.0.0.1:8080/durum >/dev/null 2>&1; then
 fi
 
 echo "Auto Drawing aciliyor: http://127.0.0.1:8080"
-am start -a android.intent.action.VIEW -d "http://127.0.0.1:8080" >/dev/null 2>&1 || true
+am start -n com.infinitystudio.autodrawingoverlay/.MainActivity >/dev/null 2>&1 || true
