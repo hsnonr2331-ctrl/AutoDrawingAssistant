@@ -10,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.net.HttpURLConnection
@@ -17,9 +18,9 @@ import java.net.URL
 import kotlin.concurrent.thread
 
 class OverlayService : Service() {
-    private lateinit var windowManager: WindowManager
+    private lateinit var wm: WindowManager
     private var panel: View? = null
-    private lateinit var layoutParams: WindowManager.LayoutParams
+    private lateinit var params: WindowManager.LayoutParams
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -31,66 +32,81 @@ class OverlayService : Service() {
     private fun send(path: String) {
         thread {
             try {
-                val connection = URL("http://127.0.0.1:8080$path").openConnection() as HttpURLConnection
-                connection.requestMethod = "POST"
-                connection.connectTimeout = 1500
-                connection.readTimeout = 1500
-                connection.inputStream.close()
-                connection.disconnect()
+                (URL("http://127.0.0.1:8080$path").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 1500
+                    readTimeout = 1500
+                    inputStream.close()
+                    disconnect()
+                }
             } catch (_: Exception) {
-                // The Python control server may not be running; keep the overlay responsive.
             }
         }
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     private fun showPanel() {
         if (panel != null) return
 
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(12, 10, 12, 10)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             setBackgroundColor(0xEE20242A.toInt())
         }
 
-        val header = TextView(this).apply {
+        val head = TextView(this).apply {
             text = "AUTO DRAWING  ⋮  Sürükle"
             setTextColor(Color.WHITE)
             textSize = 14f
-            setPadding(8, 8, 8, 8)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
 
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun btn(label: String, action: () -> Unit) = Button(this).apply {
+            text = label
+            setOnClickListener { action() }
         }
+        controls.addView(btn("Başlat") { send("/overlay/start") })
+        controls.addView(btn("Durdur") { send("/overlay/stop") })
+        controls.addView(btn("Kapat") { stopSelf() })
 
-        fun makeButton(label: String, action: () -> Unit): Button {
-            return Button(this).apply {
-                text = label
-                setOnClickListener { action() }
-            }
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(0x5533AAFF)
         }
-
-        controls.addView(makeButton("Başlat") { send("/overlay/start") })
-        controls.addView(makeButton("Durdur") { send("/overlay/stop") })
-        controls.addView(makeButton("Kapat") { stopSelf() })
-
-        val drawingFrame = TextView(this).apply {
-            text = "ÇİZİM ALANI\nBoyutlandırma henüz etkin değil"
+        val frameText = TextView(this).apply {
+            text = "ÇİZİM ALANI"
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x5533AAFF)
             textSize = 14f
-            minWidth = 220
-            minHeight = 180
         }
+        frame.addView(frameText, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
 
-        root.addView(header)
+        val resizeHandle = TextView(this).apply {
+            text = "◢"
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC1565C0.toInt())
+            contentDescription = "Çizim alanını boyutlandır"
+        }
+        val handleSize = dp(36)
+        frame.addView(resizeHandle, FrameLayout.LayoutParams(handleSize, handleSize, Gravity.BOTTOM or Gravity.END))
+
+        val initialWidth = dp(240)
+        val initialHeight = dp(180)
+        frame.layoutParams = LinearLayout.LayoutParams(initialWidth, initialHeight)
+
+        root.addView(head)
         root.addView(controls)
-        root.addView(drawingFrame)
+        root.addView(frame)
 
-        layoutParams = WindowManager.LayoutParams(
+        params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -98,44 +114,76 @@ class OverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 30
-            y = 120
+            x = dp(30)
+            y = dp(120)
         }
 
-        header.setOnTouchListener(object : View.OnTouchListener {
+        head.setOnTouchListener(object : View.OnTouchListener {
             private var startX = 0f
             private var startY = 0f
-            private var originalX = 0
-            private var originalY = 0
+            private var startWindowX = 0
+            private var startWindowY = 0
 
             override fun onTouch(view: View, event: MotionEvent): Boolean {
                 when (event.action) {
                     MotionEvent.ACTION_DOWN -> {
                         startX = event.rawX
                         startY = event.rawY
-                        originalX = layoutParams.x
-                        originalY = layoutParams.y
+                        startWindowX = params.x
+                        startWindowY = params.y
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        layoutParams.x = originalX + (event.rawX - startX).toInt()
-                        layoutParams.y = originalY + (event.rawY - startY).toInt()
-                        windowManager.updateViewLayout(root, layoutParams)
+                        params.x = startWindowX + (event.rawX - startX).toInt()
+                        params.y = startWindowY + (event.rawY - startY).toInt()
+                        wm.updateViewLayout(root, params)
                         return true
                     }
                 }
-                return false
+                return event.action == MotionEvent.ACTION_UP
+            }
+        })
+
+        resizeHandle.setOnTouchListener(object : View.OnTouchListener {
+            private var startX = 0f
+            private var startY = 0f
+            private var startWidth = initialWidth
+            private var startHeight = initialHeight
+
+            override fun onTouch(view: View, event: MotionEvent): Boolean {
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = event.rawX
+                        startY = event.rawY
+                        startWidth = frame.layoutParams.width
+                        startHeight = frame.layoutParams.height
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val minWidth = dp(140)
+                        val minHeight = dp(100)
+                        val newWidth = (startWidth + event.rawX - startX).toInt().coerceAtLeast(minWidth)
+                        val newHeight = (startHeight + event.rawY - startY).toInt().coerceAtLeast(minHeight)
+                        frame.layoutParams = LinearLayout.LayoutParams(newWidth, newHeight)
+                        frame.requestLayout()
+                        root.requestLayout()
+                        wm.updateViewLayout(root, params)
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> return true
+                }
+                return true
             }
         })
 
         panel = root
-        windowManager.addView(root, layoutParams)
+        wm.addView(root, params)
     }
 
     override fun onDestroy() {
         panel?.let {
             try {
-                windowManager.removeView(it)
+                wm.removeView(it)
             } catch (_: Exception) {
             }
         }
