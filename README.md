@@ -19,3 +19,8 @@ bash ~/AutoDrawingAssistant/start.sh
 ```
 
 Depoda `install.sh`, `start.sh` ve `auto_drawing_web.py` dosyaları bulunmalıdır.
+
+
+## APK İndir
+
+[AutoDrawingAssistant APK – İndir](https://github.com/hsnonr2331-ctrl/AutoDrawingAssistant/releases/latest/download/AutoDrawingAssistant.apk)
