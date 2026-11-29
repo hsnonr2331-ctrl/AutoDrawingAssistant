@@ -23,4 +23,6 @@ Depoda `install.sh`, `start.sh` ve `auto_drawing_web.py` dosyaları bulunmalıd�
 
 ## APK İndir
 
-[AutoDrawingAssistant APK – İndir](https://github.com/hsnonr2331-ctrl/AutoDrawingAssistant/releases/latest/download/AutoDrawingAssistant.apk)
+[AutoDrawingAssistant APK – Releases'tan İndir](https://github.com/hsnonr2331-ctrl/AutoDrawingAssistant/releases/latest/download/AutoDrawingAssistant.apk)
+
+[AutoDrawingAssistant APK – GitHub Actions'tan İndir](https://github.com/hsnonr2331-ctrl/AutoDrawingAssistant/actions/runs/46198628830/artifacts/15284911298))
